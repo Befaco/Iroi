@@ -26,8 +26,7 @@ private:
     
     Modulation* modulation_;
 
-    StereoDcBlockingFilter* inputDcFilter_;
-    StereoDcBlockingFilter* outputDcFilter_;
+    DcBlockingFilter inputDcFilter_[2];
 
     EnvFollower* inEnvFollower_[2];
     EnvFollower* outEnvFollower_[2];
@@ -35,6 +34,40 @@ private:
     FilterPosition filterPosition_, lastFilterPosition_;
 
     bool bypass_;
+
+    // Per-block state for per-sample processing, set by BeginBlock()
+    size_t blockPos_ = 0;
+    float outGain_ = 0.f;
+
+    void UpdateFilterPosition()
+    {
+        if (patchCtrls_->filterPosition < 0.25f)
+        {
+            filterPosition_ = FilterPosition::POSITION_1;
+        }
+        else if (patchCtrls_->filterPosition >= 0.25f && patchCtrls_->filterPosition < 0.5f)
+        {
+            filterPosition_ = FilterPosition::POSITION_2;
+        }
+        else if (patchCtrls_->filterPosition >= 0.5f && patchCtrls_->filterPosition < 0.75f)
+        {
+            filterPosition_ = FilterPosition::POSITION_3;
+        }
+        else if (patchCtrls_->filterPosition >= 0.75f)
+        {
+            filterPosition_ = FilterPosition::POSITION_4;
+        }
+
+        if (filterPosition_ != lastFilterPosition_)
+        {
+            lastFilterPosition_ = filterPosition_;
+            patchState_->filterPositionFlag = true;
+        }
+        else
+        {
+            patchState_->filterPositionFlag = false;
+        }
+    }
 
 public:
     Iroi(PatchCtrls* patchCtrls, PatchCvs* patchCvs, PatchState* patchState)
@@ -57,9 +90,6 @@ public:
             outEnvFollower_[i] = EnvFollower::create();
             outEnvFollower_[i]->setLambda(0.9f);
         }
-
-        inputDcFilter_ = StereoDcBlockingFilter::create();
-        outputDcFilter_ = StereoDcBlockingFilter::create();
 
         filterPosition_ = FilterPosition::POSITION_1;
         lastFilterPosition_ = FilterPosition::POSITION_1;
@@ -107,36 +137,12 @@ public:
             patchState_->inputLevel[i] = Mix2(inEnvFollower_[0]->process(left[i]), inEnvFollower_[1]->process(right[i]));
         }
 
-        inputDcFilter_->process(buffer, buffer);
+        inputDcFilter_[LEFT_CHANNEL].process(left);
+        inputDcFilter_[RIGHT_CHANNEL].process(right);
 
         modulation_->Process();
 
-        if (patchCtrls_->filterPosition < 0.25f)
-        {
-            filterPosition_ = FilterPosition::POSITION_1;
-        }
-        else if (patchCtrls_->filterPosition >= 0.25f && patchCtrls_->filterPosition < 0.5f)
-        {
-            filterPosition_ = FilterPosition::POSITION_2;
-        }
-        else if (patchCtrls_->filterPosition >= 0.5f && patchCtrls_->filterPosition < 0.75f)
-        {
-            filterPosition_ = FilterPosition::POSITION_3;
-        }
-        else if (patchCtrls_->filterPosition >= 0.75f)
-        {
-            filterPosition_ = FilterPosition::POSITION_4;
-        }
-
-        if (filterPosition_ != lastFilterPosition_)
-        {
-            lastFilterPosition_ = filterPosition_;
-            patchState_->filterPositionFlag = true;
-        }
-        else
-        {
-            patchState_->filterPositionFlag = false;
-        }
+        UpdateFilterPosition();
 
         if (FilterPosition::POSITION_1 == filterPosition_)
         {
@@ -165,5 +171,89 @@ public:
         {
             patchState_->outputLevel[i] = Mix2(outEnvFollower_[0]->process(left[i]), outEnvFollower_[1]->process(right[i]));
         }
+    }
+
+    // BeginBlock(), ProcessSample(), EndBlock() are for per-sample processing. 
+	// Call BeginBlock() before each block, then call ProcessSample() repeatedly for each sample,
+	// then call EndBlock() at the end.
+    //
+    // Note: The modulation's envelope follower reads the input level of the previous block
+    inline void BeginBlock()
+    {
+        blockPos_ = 0;
+
+        if (bypass_)
+        {
+            return;
+        }
+
+        modulation_->Process();
+
+        UpdateFilterPosition();
+
+        const size_t size = patchState_->blockSize;
+        filter_->prepare(size);
+        resonator_->prepare(size);
+        echo_->prepare(size);
+        ambience_->prepare(size);
+
+        outGain_ = kOutputMakeupGain * patchState_->outLevel;
+    }
+
+    inline void ProcessSample(float &left, float &right)
+    {
+        if (bypass_)
+        {
+            return;
+        }
+
+        const float inLevel = Mix2(inEnvFollower_[0]->process(left), inEnvFollower_[1]->process(right));
+
+        left = inputDcFilter_[LEFT_CHANNEL].process(left);
+        right = inputDcFilter_[RIGHT_CHANNEL].process(right);
+
+        if (FilterPosition::POSITION_1 == filterPosition_)
+        {
+            filter_->processSample(left, right);
+        }
+        resonator_->processSample(left, right);
+        if (FilterPosition::POSITION_2 == filterPosition_)
+        {
+            filter_->processSample(left, right);
+        }
+        echo_->processSample(left, right);
+        if (FilterPosition::POSITION_3 == filterPosition_)
+        {
+            filter_->processSample(left, right);
+        }
+        ambience_->processSample(left, right);
+        if (FilterPosition::POSITION_4 == filterPosition_)
+        {
+            filter_->processSample(left, right);
+        }
+
+        left *= outGain_;
+        right *= outGain_;
+
+        // Level LED.
+        const float outLevel = Mix2(outEnvFollower_[0]->process(left), outEnvFollower_[1]->process(right));
+
+        if (blockPos_ < patchState_->inputLevel.getSize())
+        {
+            patchState_->inputLevel[blockPos_] = inLevel;
+            patchState_->outputLevel[blockPos_] = outLevel;
+            blockPos_++;
+        }
+    }
+
+    inline void EndBlock()
+    {
+        if (bypass_)
+        {
+            return;
+        }
+
+        echo_->finish();
+        ambience_->finish();
     }
 };
